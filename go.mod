@@ -2,7 +2,7 @@ module github.com/fasthttpd/fasthttpd
 
 go 1.26.0
 
-toolchain go1.26.11
+toolchain go1.26.12
 
 require (
 	github.com/mojatter/io2 v0.9.0
@@ -17,6 +17,6 @@ require (
 require (
 	github.com/klauspost/compress v1.20.5 // indirect
 	github.com/molecule-man/go-brrr v1.3.1 // indirect
-	golang.org/x/net v0.63.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
