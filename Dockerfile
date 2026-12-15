@@ -1,4 +1,4 @@
-FROM golang:1.26.11-alpine
+FROM golang:1.26.12-alpine
 
 ENV GO111MODULE=on
 ENV GOPATH=""
