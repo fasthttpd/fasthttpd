@@ -109,7 +109,7 @@ func (b *proxyBalancer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Detach from RequestCtx, which fasthttp resets and reuses, possibly before this returns.
-	rc, _ := r.Context().(*fasthttp.RequestCtx)
+	rc, _ := r.Context().Value(fasthttpadaptor.RequestCtxKey).(*fasthttp.RequestCtx)
 	ctx, cancel := context.WithCancel(context.Background())
 	release := &releaseCloser{cancel: cancel}
 	defer release.Close() //nolint:errcheck // Close never fails
