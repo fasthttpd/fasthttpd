@@ -63,19 +63,28 @@ func minimalTreeMap() tree.Map {
 }
 
 type FastHttpd struct {
-	flagSet          *flag.FlagSet
-	isVersion        bool
-	isHelp           bool
-	isTest           bool
-	dumpFormat       dumpFormat
-	configFile       string
-	editExprs        util.StringList
-	servers          []*fasthttp.Server
-	shutdownTimeouts []time.Duration
+	flagSet    *flag.FlagSet
+	isVersion  bool
+	isHelp     bool
+	isTest     bool
+	dumpFormat dumpFormat
+	configFile string
+	editExprs  util.StringList
+
+	serversMu    sync.Mutex
+	servers      []listeningServer
+	shuttingDown bool
 
 	hupMu    sync.Mutex
 	hupCh    chan os.Signal
 	hupClose sync.Once
+}
+
+// listeningServer is a server with the listener it serves.
+type listeningServer struct {
+	server          *fasthttp.Server
+	ln              net.Listener
+	shutdownTimeout time.Duration
 }
 
 func NewFastHttpd() *FastHttpd {
@@ -177,8 +186,12 @@ func (d *FastHttpd) run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
+
 		<-ctx.Done()
+		stop() // a second signal terminates the process immediately
 		if err := d.Shutdown(); err != nil {
 			log.Printf("failed to shutdown: %v", err)
 		}
@@ -187,6 +200,7 @@ func (d *FastHttpd) run() error {
 	d.handleHUP()
 
 	errChs := make(chan error, len(listenedCfgs))
+	started := 0
 	for listen, cfgs := range listenedCfgs {
 		h, err := handler.NewServerHandler(cfgs)
 		if err != nil {
@@ -203,9 +217,12 @@ func (d *FastHttpd) run() error {
 			return err
 		}
 
+		if !d.addServer(listeningServer{server, ln, cfgs[0].ShutdownTimeoutDuration()}) {
+			_ = ln.Close()
+			break
+		}
 		h.Logger().Printf("starting fasthttpd on %q", listen)
-		d.servers = append(d.servers, server)
-		d.shutdownTimeouts = append(d.shutdownTimeouts, cfgs[0].ShutdownTimeoutDuration())
+		started++
 
 		go func() {
 			err := server.Serve(ln)
@@ -214,10 +231,14 @@ func (d *FastHttpd) run() error {
 	}
 
 	var errs []error
-	for range listenedCfgs {
+	for range started {
 		if err := <-errChs; err != nil {
 			errs = append(errs, err)
 		}
+	}
+	// Serve returns as soon as shutdown starts, so wait for in-flight requests.
+	if ctx.Err() != nil {
+		<-shutdownDone
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("failed to serve: %v", errors.Join(errs...))
@@ -258,22 +279,41 @@ func (d *FastHttpd) stopHUP() {
 	})
 }
 
+// addServer registers s for Shutdown, or returns false if shutdown has already started.
+func (d *FastHttpd) addServer(s listeningServer) bool {
+	d.serversMu.Lock()
+	defer d.serversMu.Unlock()
+
+	if d.shuttingDown {
+		return false
+	}
+	d.servers = append(d.servers, s)
+	return true
+}
+
 func (d *FastHttpd) Shutdown() error {
 	d.stopHUP()
 
+	d.serversMu.Lock()
+	d.shuttingDown = true
+	servers := d.servers
+	d.serversMu.Unlock()
+
 	var wg sync.WaitGroup
-	errs := make([]error, len(d.servers))
-	for i, server := range d.servers {
+	errs := make([]error, len(servers))
+	for i, s := range servers {
 		wg.Go(func() {
 			ctx := context.Background()
-			if timeout := d.shutdownTimeouts[i]; timeout > 0 {
+			if timeout := s.shutdownTimeout; timeout > 0 {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeout(ctx, timeout)
 				defer cancel()
 			}
-			if err := server.ShutdownWithContext(ctx); err != nil {
+			if err := s.server.ShutdownWithContext(ctx); err != nil {
 				errs[i] = err
 			}
+			// ShutdownWithContext misses ln if Serve has not been called yet.
+			_ = s.ln.Close()
 		})
 	}
 	wg.Wait()
