@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -84,44 +85,101 @@ func TestFastHttpd(t *testing.T) {
 func TestFastHttpd_HandleHUP(t *testing.T) {
 	// Note: no t.Parallel — this test sends SIGHUP to the whole test process.
 
-	tmpDir := t.TempDir()
-	output := filepath.Join(tmpDir, "hup.log")
+	// Keep an unhandled SIGHUP from killing the test process.
+	guard := make(chan os.Signal, 1)
+	signal.Notify(guard, syscall.SIGHUP)
+	defer signal.Stop(guard)
 
-	rotator, err := logger.SharedRotator(output, config.Rotation{
-		MaxSize:    1,
-		MaxBackups: 2,
-		MaxAge:     3,
-		LocalTime:  true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer rotator.Close()
-
-	if _, err := rotator.Write([]byte("before rotate\n")); err != nil {
-		t.Fatal(err)
+	testCases := []struct {
+		caseName string
+		draining bool
+	}{
+		{caseName: "running", draining: false},
+		{caseName: "draining", draining: true},
 	}
 
-	d := NewFastHttpd()
-	d.handleHUP()
-	defer d.Shutdown() //nolint:errcheck
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			tmpDir := t.TempDir()
+			rotator, err := logger.SharedRotator(filepath.Join(tmpDir, "hup.log"), config.Rotation{
+				MaxSize:    1,
+				MaxBackups: 2,
+				MaxAge:     3,
+				LocalTime:  true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer rotator.Close()
 
-	if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
-		t.Fatal(err)
-	}
+			if _, err := rotator.Write([]byte("before rotate\n")); err != nil {
+				t.Fatal(err)
+			}
 
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		entries, err := os.ReadDir(tmpDir)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if len(entries) >= 2 {
-			return
-		}
-		time.Sleep(20 * time.Millisecond)
+			ln := fasthttputil.NewInmemoryListener()
+			defer ln.Close()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			server := &fasthttp.Server{
+				Handler: func(ctx *fasthttp.RequestCtx) {
+					close(entered)
+					<-release
+				},
+			}
+			d := &FastHttpd{servers: []listeningServer{{server: server, ln: ln}}}
+			d.handleHUP()
+
+			serveDone := make(chan error, 1)
+			go func() { serveDone <- server.Serve(ln) }()
+
+			shutdownDone := make(chan error, 1)
+			shutdown := func() { shutdownDone <- d.Shutdown() }
+			defer func() {
+				close(release)
+				if !tc.draining {
+					go shutdown()
+				}
+				if err := <-shutdownDone; err != nil {
+					t.Errorf("Shutdown() returned %v; want nil", err)
+				}
+			}()
+
+			if tc.draining {
+				c, err := ln.Dial()
+				if err != nil {
+					go shutdown()
+					t.Fatal(err)
+				}
+				defer c.Close()
+
+				if _, err := c.Write([]byte("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")); err != nil {
+					go shutdown()
+					t.Fatal(err)
+				}
+				<-entered
+				go shutdown()
+				<-serveDone // Serve returns once shutdown has started
+			}
+
+			if err := syscall.Kill(os.Getpid(), syscall.SIGHUP); err != nil {
+				t.Fatal(err)
+			}
+
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				entries, err := os.ReadDir(tmpDir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(entries) >= 2 {
+					return
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			t.Fatal("rotation did not happen within deadline")
+		})
 	}
-	t.Fatal("rotation did not happen within deadline")
 }
 
 func TestFastHttpd_Shutdown(t *testing.T) {

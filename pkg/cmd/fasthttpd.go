@@ -62,6 +62,7 @@ func minimalTreeMap() tree.Map {
 	}
 }
 
+// FastHttpd runs the fasthttpd command. It is not reusable after Main returns or Shutdown is called.
 type FastHttpd struct {
 	flagSet    *flag.FlagSet
 	isVersion  bool
@@ -292,8 +293,6 @@ func (d *FastHttpd) addServer(s listeningServer) bool {
 }
 
 func (d *FastHttpd) Shutdown() error {
-	d.stopHUP()
-
 	d.serversMu.Lock()
 	d.shuttingDown = true
 	servers := d.servers
@@ -317,6 +316,8 @@ func (d *FastHttpd) Shutdown() error {
 		})
 	}
 	wg.Wait()
+	// Not before the wait: an unhandled SIGHUP would kill the process and its in-flight requests.
+	d.stopHUP()
 	return errors.Join(errs...)
 }
 
