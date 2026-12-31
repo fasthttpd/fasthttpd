@@ -299,6 +299,39 @@ func TestRoute_NotFound(t *testing.T) {
 	}
 }
 
+func TestRoute_RouteIndex(t *testing.T) {
+	rs, err := NewRoutes(config.Config{
+		Handlers: map[string]tree.Map{"a": {}, "b": {}},
+		Routes: []config.Route{
+			{Path: "/", Match: config.MatchPrefix, Handler: "a", NextIfNotFound: true},
+			{Path: "/other", Match: config.MatchEqual, Handler: "a"},
+			{Path: "/", Match: config.MatchPrefix, Handler: "b"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testCases := []struct {
+		caseName string
+		off      int
+		want     int
+	}{
+		{caseName: "from the first route", off: 0, want: 0},
+		{caseName: "skipping an unmatched route", off: 1, want: 2},
+		{caseName: "from the matched route", off: 2, want: 2},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			result := rs.Route([]byte(http.MethodGet), []byte("/x"), tc.off)
+			defer result.Release()
+
+			if result.RouteIndex != tc.want {
+				t.Errorf("RouteIndex got %d; want %d", result.RouteIndex, tc.want)
+			}
+		})
+	}
+}
+
 func Test_onResultReleased(t *testing.T) {
 	cfg := config.Config{
 		Routes: []config.Route{
