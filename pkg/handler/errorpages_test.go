@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -317,6 +319,7 @@ func TestErrorPages_Headers(t *testing.T) {
 		caseName        string
 		status          int
 		reqHeaders      map[string][]string
+		rawHeaderNames  bool
 		respHeaders     map[string]string
 		wantBody        string
 		wantContentType string
@@ -328,6 +331,21 @@ func TestErrorPages_Headers(t *testing.T) {
 		{caseName: "If-None-Match", status: 404, reqHeaders: map[string][]string{"If-None-Match": {`"a"`, `"b"`}}, wantBody: customBody},
 		{caseName: "Range", status: 404, reqHeaders: map[string][]string{"Range": {"bytes=0-5"}}, wantBody: customBody},
 		{caseName: "If-Range", status: 404, reqHeaders: map[string][]string{"Range": {"bytes=0-5"}, "If-Range": {"Fri, 01 Jan 2100 00:00:00 GMT"}}, wantBody: customBody},
+		{caseName: "If-Match", status: 404, reqHeaders: map[string][]string{"If-Match": {`"a"`, `"b"`}}, wantBody: customBody},
+		{caseName: "If-Unmodified-Since", status: 404, reqHeaders: map[string][]string{"If-Unmodified-Since": {"Mon, 01 Jan 2001 00:00:00 GMT"}}, wantBody: customBody},
+		{
+			caseName: "header names not normalized",
+			status:   404,
+			reqHeaders: map[string][]string{
+				"if-modified-since":   {"Fri, 01 Jan 2100 00:00:00 GMT"},
+				"if-unmodified-since": {"Mon, 01 Jan 2001 00:00:00 GMT"},
+				"if-none-match":       {"*"},
+				"IF-MATCH":            {`"a"`, `"b"`},
+				"range":               {"bytes=0-5"},
+			},
+			rawHeaderNames: true,
+			wantBody:       customBody,
+		},
 		{caseName: "Accept-Encoding", status: 418, reqHeaders: map[string][]string{"Accept-Encoding": {"gzip, br"}}, wantBody: "Custom compressible page"},
 		{
 			caseName:        "upstream entity headers on custom page",
@@ -376,6 +394,9 @@ func TestErrorPages_Headers(t *testing.T) {
 				ctx := &fasthttp.RequestCtx{}
 				ctx.Init(&fasthttp.Request{}, nil, log)
 				ctx.Request.SetRequestURI("/missing")
+				if tc.rawHeaderNames {
+					ctx.Request.Header.DisableNormalizing()
+				}
 				for k, vs := range tc.reqHeaders {
 					for _, v := range vs {
 						ctx.Request.Header.Add(k, v)
@@ -427,6 +448,103 @@ func TestErrorPages_Headers(t *testing.T) {
 			}
 			if got := errorPages.missing[tc.status-errorPagesStatusOffset].Load(); got != tc.wantMissing {
 				t.Errorf("missing got %v; want %v", got, tc.wantMissing)
+			}
+		})
+	}
+}
+
+// A client-sent Trailer must not keep the restored headers from being stripped again.
+func TestErrorPages_RequestTrailer(t *testing.T) {
+	log, err := logger.NewLoggerWriter(config.Log{}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testCases := []struct {
+		caseName string
+		value    string
+	}{
+		{caseName: "If-Modified-Since", value: "Fri, 01 Jan 2100 00:00:00 GMT"},
+		{caseName: "If-Match", value: `"a"`},
+		{caseName: "If-Unmodified-Since", value: "Mon, 01 Jan 2001 00:00:00 GMT"},
+	}
+	for _, tc := range testCases {
+		for _, rawHeaderNames := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s rawHeaderNames=%v", tc.caseName, rawHeaderNames), func(t *testing.T) {
+				errorPages := NewErrorPages("testdata/public", map[string]string{"404": "/err/404.html"})
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Init(&fasthttp.Request{}, nil, log)
+				if rawHeaderNames {
+					ctx.Request.Header.DisableNormalizing()
+				}
+				req := fmt.Sprintf("GET /missing HTTP/1.1\r\nHost: localhost\r\nTrailer: %[1]s\r\n%[1]s: %[2]s\r\n\r\n", tc.caseName, tc.value)
+				if err := ctx.Request.Read(bufio.NewReader(strings.NewReader(req))); err != nil {
+					t.Fatal(err)
+				}
+				for n := range 3 {
+					ctx.Response.Reset()
+					ctx.Response.SetStatusCode(http.StatusNotFound)
+					errorPages.Handle(ctx)
+
+					if got := string(ctx.Response.Body()); !strings.HasPrefix(got, "Custom 404 Not Found") {
+						t.Errorf("pass %d: body got %s; want custom page", n, got)
+					}
+				}
+				if errorPages.missing[http.StatusNotFound-errorPagesStatusOffset].Load() {
+					t.Error("page marked missing")
+				}
+			})
+		}
+	}
+}
+
+// A Trailer set by a filter moves the headers it names to the trailer section, where FS still reads them.
+func TestErrorPages_LocalTrailer(t *testing.T) {
+	log, err := logger.NewLoggerWriter(config.Log{}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testCases := []struct {
+		caseName       string
+		name           string
+		values         []string
+		rawHeaderNames bool
+	}{
+		{caseName: "If-Modified-Since", name: "If-Modified-Since", values: []string{"Fri, 01 Jan 2100 00:00:00 GMT"}},
+		{caseName: "If-Match", name: "If-Match", values: []string{`"a"`, `"b"`}},
+		{caseName: "If-Unmodified-Since", name: "If-Unmodified-Since", values: []string{"Mon, 01 Jan 2001 00:00:00 GMT"}},
+		{caseName: "raw If-Modified-Since", name: "If-Modified-Since", values: []string{"Fri, 01 Jan 2100 00:00:00 GMT"}, rawHeaderNames: true},
+		{caseName: "raw If-Match", name: "If-Match", values: []string{`"a"`, `"b"`}, rawHeaderNames: true},
+		{caseName: "raw If-Unmodified-Since", name: "If-Unmodified-Since", values: []string{"Mon, 01 Jan 2001 00:00:00 GMT"}, rawHeaderNames: true},
+		{caseName: "raw lowercase", name: "if-match", values: []string{`"a"`, `"b"`}, rawHeaderNames: true},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			errorPages := NewErrorPages("testdata/public", map[string]string{"404": "/err/404.html"})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&fasthttp.Request{}, nil, log)
+			if tc.rawHeaderNames {
+				ctx.Request.Header.DisableNormalizing()
+			}
+			ctx.Request.SetRequestURI("/missing")
+			for _, v := range tc.values {
+				ctx.Request.Header.Add(tc.name, v)
+			}
+			ctx.Request.Header.Set("Trailer", tc.name)
+			want := ctx.Request.Header.String() + string(ctx.Request.Header.TrailerHeader())
+			for n := range 3 {
+				ctx.Response.Reset()
+				ctx.Response.SetStatusCode(http.StatusNotFound)
+				errorPages.Handle(ctx)
+
+				if got := string(ctx.Response.Body()); !strings.HasPrefix(got, "Custom 404 Not Found") {
+					t.Errorf("pass %d: body got %s; want custom page", n, got)
+				}
+				if got := ctx.Request.Header.String() + string(ctx.Request.Header.TrailerHeader()); got != want {
+					t.Errorf("pass %d: request header got %q; want %q", n, got, want)
+				}
+			}
+			if errorPages.missing[http.StatusNotFound-errorPagesStatusOffset].Load() {
+				t.Error("page marked missing")
 			}
 		})
 	}

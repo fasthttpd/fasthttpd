@@ -1,7 +1,9 @@
 package handler
 
 import (
+	"bytes"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync/atomic"
 
@@ -88,11 +90,50 @@ func (p *ErrorPages) Handle(ctx *fasthttp.RequestCtx) {
 }
 
 // fsRequestHeaders can make fasthttp.FS answer other than 200 with the page (#116).
-var fsRequestHeaders = [...]string{
-	fasthttp.HeaderIfModifiedSince,
-	fasthttp.HeaderIfNoneMatch,
-	fasthttp.HeaderRange,
-	fasthttp.HeaderIfRange,
+var fsRequestHeaders = [][]byte{
+	[]byte(fasthttp.HeaderIfModifiedSince),
+	[]byte(fasthttp.HeaderIfUnmodifiedSince),
+	[]byte(fasthttp.HeaderIfNoneMatch),
+	[]byte(fasthttp.HeaderIfMatch),
+	[]byte(fasthttp.HeaderRange),
+	[]byte(fasthttp.HeaderIfRange),
+}
+
+type headerField struct {
+	key, value []byte
+}
+
+// takeFSRequestHeaders removes fsRequestHeaders in any case, as FS matches them, and returns them.
+func takeFSRequestHeaders(h *fasthttp.RequestHeader) []headerField {
+	var names [][]byte
+	collect := func(k []byte) {
+		isKey := func(name []byte) bool { return bytes.Equal(name, k) }
+		isFold := func(name []byte) bool { return bytes.EqualFold(name, k) }
+		if slices.ContainsFunc(fsRequestHeaders, isFold) && !slices.ContainsFunc(names, isKey) {
+			names = append(names, bytes.Clone(k))
+		}
+	}
+	for k := range h.All() {
+		collect(k)
+	}
+	// All skips fields that a Trailer set by a filter moved to the trailer section, but FS reads them.
+	for k := range h.Trailers() {
+		collect(k)
+	}
+
+	var taken []headerField
+	for _, name := range names {
+		values := h.PeekAll(string(name))
+		if len(values) == 0 {
+			// Del would also drop a received trailer, which FS ignores and AddBytesKV cannot restore.
+			continue
+		}
+		for _, v := range values {
+			taken = append(taken, headerField{name, bytes.Clone(v)})
+		}
+		h.DelBytes(name)
+	}
+	return taken
 }
 
 // entityHeaders describe the body of the response that an error page replaces (#120).
@@ -120,13 +161,7 @@ func (p *ErrorPages) sendError(ctx *fasthttp.RequestCtx, i int, path []byte) {
 	status := ctx.Response.StatusCode()
 	uri := string(ctx.Request.RequestURI())
 	// The request may go on to the next route with nextIfNotFound, so every value is restored.
-	var saved [len(fsRequestHeaders)][][]byte
-	for j, k := range fsRequestHeaders {
-		for _, v := range ctx.Request.Header.PeekAll(k) {
-			saved[j] = append(saved[j], append([]byte{}, v...))
-		}
-		ctx.Request.Header.Del(k)
-	}
+	saved := takeFSRequestHeaders(&ctx.Request.Header)
 
 	delEntityHeaders(&ctx.Response.Header)
 	ctx.Request.SetRequestURIBytes(path)
@@ -134,10 +169,8 @@ func (p *ErrorPages) sendError(ctx *fasthttp.RequestCtx, i int, path []byte) {
 	statusFS := ctx.Response.StatusCode()
 
 	ctx.Request.SetRequestURI(uri)
-	for j, k := range fsRequestHeaders {
-		for _, v := range saved[j] {
-			ctx.Request.Header.AddBytesV(k, v)
-		}
+	for _, f := range saved {
+		ctx.Request.Header.AddBytesKV(f.key, f.value)
 	}
 	ctx.SetStatusCode(status)
 
