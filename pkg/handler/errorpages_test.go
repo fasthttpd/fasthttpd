@@ -549,3 +549,44 @@ func TestErrorPages_LocalTrailer(t *testing.T) {
 		})
 	}
 }
+
+func TestErrorPages_Host(t *testing.T) {
+	log, err := logger.NewLoggerWriter(config.Log{}, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testCases := []struct {
+		caseName string
+		host     string
+	}{
+		{caseName: "valid", host: "example.com:8080"},
+		{caseName: "empty", host: ""},
+		{caseName: "invalid userinfo", host: "a<b@c"},
+		{caseName: "space in userinfo", host: "a b@c"},
+		{caseName: "invalid host", host: "[::1"},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.caseName, func(t *testing.T) {
+			errorPages := NewErrorPages("testdata/public", map[string]string{"400": "/err/404.html"})
+			ctx := &fasthttp.RequestCtx{}
+			ctx.Init(&fasthttp.Request{}, nil, log)
+			ctx.Request.Header.SetHost(tc.host)
+			ctx.Request.SetRequestURI("/missing?a=b")
+			ctx.Response.SetStatusCode(http.StatusBadRequest)
+			errorPages.Handle(ctx)
+
+			if got := string(ctx.Response.Body()); !strings.HasPrefix(got, "Custom 404 Not Found") {
+				t.Errorf("body got %s; want custom page", got)
+			}
+			if errorPages.missing[http.StatusBadRequest-errorPagesStatusOffset].Load() {
+				t.Error("page marked missing")
+			}
+			if got := string(ctx.Request.Header.Host()); got != tc.host {
+				t.Errorf("Host got %q; want %q", got, tc.host)
+			}
+			if got := string(ctx.Request.RequestURI()); got != "/missing?a=b" {
+				t.Errorf("RequestURI got %q; want %q", got, "/missing?a=b")
+			}
+		})
+	}
+}
