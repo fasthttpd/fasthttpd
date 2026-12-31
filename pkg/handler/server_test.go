@@ -265,6 +265,64 @@ func Test_hostHandler_Handle(t *testing.T) {
 	}
 }
 
+func Test_hostHandler_nextIfNotFound(t *testing.T) {
+	testCases := []struct {
+		caseName string
+		// next is NextIfNotFound of each route, all of which answer 404.
+		next      []bool
+		wantCalls int
+	}{
+		{caseName: "last route stops", next: []bool{true, false}, wantCalls: 2},
+		{caseName: "every route continues", next: []bool{true, true, true}, wantCalls: 3},
+		{caseName: "middle route stops", next: []bool{true, false, true}, wantCalls: 2},
+	}
+	for _, tc := range testCases {
+		for _, cache := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s cache=%v", tc.caseName, cache), func(t *testing.T) {
+				cfg := config.Config{
+					Handlers:    map[string]tree.Map{"notFound": {}},
+					RoutesCache: config.RoutesCache{Enable: cache, Expire: 60000, Interval: 60000},
+				}
+				for _, next := range tc.next {
+					cfg.Routes = append(cfg.Routes, config.Route{
+						Path: "/", Match: config.MatchPrefix, Handler: "notFound", NextIfNotFound: next,
+					})
+				}
+				rs, err := route.NewRoutes(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				calls := 0
+				h := &hostHandler{
+					logger:    logger.NilLogger,
+					accessLog: accesslog.NilAccessLog,
+					handlers: map[string]fasthttp.RequestHandler{
+						"notFound": func(ctx *fasthttp.RequestCtx) {
+							calls++
+							// Answering 200 ends an endless retry, so a regression fails instead of hanging.
+							if calls <= 10 {
+								ctx.Response.SetStatusCode(http.StatusNotFound)
+							}
+						},
+					},
+					routes:     rs,
+					errorPages: &ErrorPages{},
+				}
+				ctx := &fasthttp.RequestCtx{}
+				ctx.Request.SetRequestURI("/nope")
+				h.Handle(ctx)
+
+				if calls != tc.wantCalls {
+					t.Errorf("handler calls got %d; want %d", calls, tc.wantCalls)
+				}
+				if got := ctx.Response.StatusCode(); got != http.StatusNotFound {
+					t.Errorf("status got %d; want %d", got, http.StatusNotFound)
+				}
+			})
+		}
+	}
+}
+
 func Test_virtualHandler(t *testing.T) {
 	h, err := newVirtualHandler([]config.Config{
 		{

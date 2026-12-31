@@ -177,7 +177,7 @@ func (rs *Routes) Route(method, path []byte, off int) *Result {
 		if len(r.filters) > 0 {
 			result.Filters = result.Filters.Append(r.filters...)
 		}
-		result.RouteIndex = i
+		result.RouteIndex = off + i
 		result.StatusCode = r.statusCode
 		result.StatusMessage = append(result.StatusMessage[:0], r.statusMessageBytes...)
 		result.Handler = r.handler
