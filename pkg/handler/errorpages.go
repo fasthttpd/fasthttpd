@@ -162,12 +162,16 @@ func (p *ErrorPages) sendError(ctx *fasthttp.RequestCtx, i int, path []byte) {
 	uri := string(ctx.Request.RequestURI())
 	// The request may go on to the next route with nextIfNotFound, so every value is restored.
 	saved := takeFSRequestHeaders(&ctx.Request.Header)
+	host := bytes.Clone(ctx.Request.Header.Host())
 
 	delEntityHeaders(&ctx.Response.Header)
+	// The URI is parsed along with Host, and an invalid Host would leave its path empty.
+	ctx.Request.Header.SetHost("localhost")
 	ctx.Request.SetRequestURIBytes(path)
 	p.fs(ctx)
 	statusFS := ctx.Response.StatusCode()
 
+	ctx.Request.Header.SetHostBytes(host)
 	ctx.Request.SetRequestURI(uri)
 	for _, f := range saved {
 		ctx.Request.Header.AddBytesKV(f.key, f.value)
